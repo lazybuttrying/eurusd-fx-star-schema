@@ -1,35 +1,61 @@
 """
 사이트 자동화(세션/폼 POST)가 막혀 있어서 우회하는 배치 인제스트 스크립트.
 
-지원 입력:
-  1) 엑셀다운로드로 받은 .xlsx/.xls 파일 (컬럼: 날짜, 통화명, 시간대, BID BEST, OFFER BEST)
-  2) 위 표를 사람이 손으로 옮겨 적은 .csv (같은 컬럼)
+지원 입력 (컬럼을 보고 포맷 자동 판별):
+
+  1) [기존] EtcExchange.jsp 계열 엑셀다운로드/CSV - EUR/USD 30분 간격 bid/offer
+     컬럼: 날짜, 통화명, 시간대, BID BEST, OFFER BEST
+     -> fact/fact_fx_quote_30m (30분 그레인, 기존과 동일하게 동작)
+
+  2) [신규] StdExRate.jsp("기간별 매매기준율") 엑셀다운로드/CSV - 통화별 일별 매매기준율
+     -> fact/fact_fx_daily_reference (일별 그레인, 이번에 새로 추가)
+
+     *** 컬럼명 미검증 경고 ***
+     STD_COLUMN_MAP은 실제 다운로드 파일을 아직 못 받아봐서, KITA 환율종합 페이지
+     (매매기준율/현찰 살 때/현찰 팔 때/송금 보낼 때/송금 받을 때)에서 확인한 표기를
+     준용한 추정치다. 실제 파일을 받으면 ValueError 메시지가 실제 컬럼 목록을 그대로
+     보여주니 그걸 보고 STD_COLUMN_MAP에 별칭을 추가해서 맞출 것.
+
+     *** 통화 컬럼이 아예 없을 가능성 경고 ***
+     StdExRate.jsp는 tvchart.html?code=USD&from=...&to=... 에서 확인했듯 "통화
+     하나 고르고 기간 조회"인 구조로 보인다. 즉 다운로드 파일 자체가 그 통화
+     하나짜리라 통화명 컬럼이 없을 수 있음 - 그 경우를 대비해 파일명에서 3자리
+     통화코드(예: EUR_기간별매매기준율.xlsx -> EUR)를 추출하는 폴백을 넣었다.
+     통화명 컬럼도 없고 파일명에도 코드가 없으면 에러로 알려준다.
+
+포맷 판별 규칙: BID BEST/OFFER BEST 컬럼이 있으면 (1), 없고 매매기준율 계열
+컬럼이 있으면 (2), 둘 다 없으면 그 파일만 건너뛴다 (배치 전체를 죽이지 않음).
 
 사용법:
-  1. /mnt/user-data/uploads/ 에 다운로드한 파일들을 올려둔다 (파일명 무관, 확장자만 .xlsx/.xls/.csv)
+  1. /mnt/user-data/uploads/ 에 다운로드한 파일들을 올려둔다 (파일명/확장자 무관,
+     .xlsx/.xls/.csv면 됨 - 포맷은 컬럼을 보고 자동 판별)
   2. python3 ingest_batch.py 실행
-  3. fact/dim parquet이 갱신된다 (기존 raw_xml 기반 데이터와 합쳐짐, 날짜 기준 중복 제거)
+  3. 포맷별로 해당 fact parquet이 갱신되고, dim_date/dim_currency_pair도 새로
+     발견된 값 기준으로 갱신된다 (날짜/통화 기준 중복 제거, 마지막 값 우선)
 
-주의: 엑셀다운로드 파일의 실제 컬럼명이 스크린샷과 다를 수 있음(예: 대문자/한글 표기 차이).
-COLUMN_MAP에서 유연하게 매칭하도록 만들어뒀지만, 실제 파일을 받아본 뒤
-한 번 더 컬럼명을 맞춰야 할 수 있음.
+주의: fact_fx_daily_reference는 아직 sql/schema.sql, sql_setup.py에 반영 안 됨
+(parquet까지만). DuckDB 제약조건 걸린 테이블로 올리려면 별도 작업 필요.
 """
 
 from __future__ import annotations
 
 import glob
-from datetime import datetime
+import re
+from datetime import date, datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as pa_ds
 
 UPLOAD_DIR = Path("/mnt/user-data/uploads")
 BASE = Path("/home/claude/fx_pipeline")
 FACT_DIR = BASE / "fact" / "fact_fx_quote_30m"
+STD_FACT_DIR = BASE / "fact" / "fact_fx_daily_reference"
 DIM_DIR = BASE / "dim"
 
-# 실제 컬럼명이 다르게 나올 경우 여기에 별칭을 추가하면 됨
+# [기존] EtcExchange.jsp 계열 (bid/offer 30분) - 변경 없음
 COLUMN_MAP = {
     "date": ["날짜", "date", "trade_date"],
     "pair_name": ["통화명", "currency", "pair"],
@@ -37,6 +63,21 @@ COLUMN_MAP = {
     "bid": ["bid best", "bid", "bidbest"],
     "offer": ["offer best", "offer", "offerbest"],
 }
+
+# [신규] StdExRate.jsp 계열 (일별 매매기준율) - 미검증 추정치, 위 모듈 docstring 참고
+STD_COLUMN_MAP = {
+    "date": ["일자", "날짜", "date"],
+    "pair_name": ["통화명", "통화", "currency", "pair"],
+    "base_rate": ["매매기준율", "매매 기준율", "기준율"],
+    "cash_buy": ["현찰 살 때", "현찰살때", "cash buy"],
+    "cash_sell": ["현찰 팔 때", "현찰팔때", "cash sell"],
+    "wire_send": ["송금 보낼 때", "송금보낼때", "wire send"],
+    "wire_receive": ["송금 받을 때", "송금받을때", "wire receive"],
+}
+
+# 앞뒤가 알파벳으로 안 막힌 대문자 3글자만 통화코드로 인정 (밑줄/공백/문자열
+# 시작끝은 통과시킴 - "EUR_기간별..." 의 언더스코어에서 매칭 안 되는 걸 방지)
+CURRENCY_CODE_RE = re.compile(r"(?<![A-Za-z])([A-Z]{3})(?![A-Za-z])")
 
 
 def _find_col(columns: list[str], candidates: list[str]) -> str | None:
@@ -47,14 +88,41 @@ def _find_col(columns: list[str], candidates: list[str]) -> str | None:
     return None
 
 
-def load_one_file(path: Path) -> pd.DataFrame:
+def _read_any(path: Path) -> pd.DataFrame:
     if path.suffix.lower() in (".xlsx", ".xls"):
-        raw = pd.read_excel(path)
-    elif path.suffix.lower() == ".csv":
-        raw = pd.read_csv(path)
-    else:
-        raise ValueError(f"지원하지 않는 확장자: {path.suffix}")
+        return pd.read_excel(path)
+    if path.suffix.lower() == ".csv":
+        return pd.read_csv(path)
+    raise ValueError(f"지원하지 않는 확장자: {path.suffix}")
 
+
+def _parse_date(v) -> date:
+    if isinstance(v, (datetime, pd.Timestamp)):
+        return v.date()
+    s = str(v).strip().replace(".", "-").replace("/", "-")
+    return datetime.strptime(s, "%Y-%m-%d").date()
+
+
+def _infer_currency_from_filename(path: Path) -> str | None:
+    m = CURRENCY_CODE_RE.search(path.stem.upper())
+    return m.group(1) if m else None
+
+
+def _detect_format(columns: list[str]) -> str:
+    """'legacy_intraday' / 'std_daily' / 'unknown'."""
+    if _find_col(columns, COLUMN_MAP["bid"]) and _find_col(columns, COLUMN_MAP["offer"]):
+        return "legacy_intraday"
+    if _find_col(columns, STD_COLUMN_MAP["base_rate"]):
+        return "std_daily"
+    return "unknown"
+
+
+# ---------------------------------------------------------------------------
+# [기존] EtcExchange.jsp 계열 (bid/offer 30분)
+# ---------------------------------------------------------------------------
+
+
+def load_legacy_intraday(raw: pd.DataFrame, path: Path) -> pd.DataFrame:
     cols = list(raw.columns)
     col_date = _find_col(cols, COLUMN_MAP["date"])
     col_time = _find_col(cols, COLUMN_MAP["time_label"])
@@ -74,14 +142,7 @@ def load_one_file(path: Path) -> pd.DataFrame:
 
     df = raw[[col_date, col_time, col_bid, col_offer]].copy()
     df.columns = ["date_raw", "time_label", "bid_best", "offer_best"]
-
-    def parse_date(v):
-        if isinstance(v, (datetime, pd.Timestamp)):
-            return v.date()
-        s = str(v).strip().replace(".", "-").replace("/", "-")
-        return datetime.strptime(s, "%Y-%m-%d").date()
-
-    df["trade_date"] = df["date_raw"].apply(parse_date)
+    df["trade_date"] = df["date_raw"].apply(_parse_date)
     df["time_label"] = df["time_label"].astype(str).str.strip()
     df["bid_best"] = pd.to_numeric(df["bid_best"], errors="coerce")
     df["offer_best"] = pd.to_numeric(df["offer_best"], errors="coerce")
@@ -151,7 +212,238 @@ def build_fact_from_raw(raw_df: pd.DataFrame) -> pd.DataFrame:
     return df[cols]
 
 
-def run():
+# ---------------------------------------------------------------------------
+# [신규] StdExRate.jsp 계열 (일별 매매기준율)
+# ---------------------------------------------------------------------------
+
+
+def load_std_daily(raw: pd.DataFrame, path: Path) -> pd.DataFrame:
+    cols = list(raw.columns)
+    col_date = _find_col(cols, STD_COLUMN_MAP["date"])
+    col_rate = _find_col(cols, STD_COLUMN_MAP["base_rate"])
+    if col_date is None or col_rate is None:
+        raise ValueError(
+            f"{path.name}: 일자/매매기준율 컬럼을 못 찾음. 실제 컬럼: {cols} "
+            f"-> STD_COLUMN_MAP을 실제 파일 컬럼명에 맞춰 수정해야 함."
+        )
+
+    col_pair = _find_col(cols, STD_COLUMN_MAP["pair_name"])
+    if col_pair is not None:
+        pair_code = raw[col_pair].astype(str).str.extract(CURRENCY_CODE_RE)[0]
+    else:
+        inferred = _infer_currency_from_filename(path)
+        if inferred is None:
+            raise ValueError(
+                f"{path.name}: 통화명 컬럼이 없고 파일명에서도 통화코드(3자리 대문자)를 "
+                f"못 찾음. 파일명을 'EUR_기간별매매기준율.xlsx'처럼 통화코드를 포함해서 "
+                f"바꾼 뒤 다시 올려주세요."
+            )
+        pair_code = pd.Series([inferred] * len(raw))
+
+    df = pd.DataFrame(
+        {
+            "trade_date": raw[col_date].apply(_parse_date),
+            "pair_code": pair_code,
+            "base_rate": pd.to_numeric(raw[col_rate], errors="coerce"),
+        }
+    )
+    for key in ("cash_buy", "cash_sell", "wire_send", "wire_receive"):
+        c = _find_col(cols, STD_COLUMN_MAP[key])
+        df[key] = pd.to_numeric(raw[c], errors="coerce") if c else np.nan
+
+    df["source_file"] = str(path)
+    return df
+
+
+def build_fact_from_std_daily(raw_df: pd.DataFrame) -> pd.DataFrame:
+    df = raw_df.copy()
+    df["pair_key"] = df["pair_code"] + "KRW"
+    df["date_key"] = df["trade_date"].apply(lambda d: int(d.strftime("%Y%m%d")))
+
+    df = df.drop_duplicates(subset=["pair_key", "date_key"], keep="last")
+    df = df.sort_values(["pair_key", "trade_date"]).reset_index(drop=True)
+    df["ret_1d"] = df.groupby("pair_key")["base_rate"].pct_change()
+    df["log_ret_1d"] = np.log(df["base_rate"]) - np.log(
+        df.groupby("pair_key")["base_rate"].shift(1)
+    )
+
+    df["reference_id"] = (
+        df["pair_key"] + "_" + df["trade_date"].apply(lambda d: d.strftime("%Y%m%d"))
+    )
+    df["ingested_at"] = pd.Timestamp.now("UTC")
+    df["quality_flag"] = np.where(df["base_rate"].isna(), "MISSING", "OK")
+    df["year"] = df["trade_date"].apply(lambda d: d.year)
+    df["month"] = df["trade_date"].apply(lambda d: d.month)
+
+    cols = [
+        "reference_id",
+        "trade_date",
+        "date_key",
+        "pair_key",
+        "pair_code",
+        "base_rate",
+        "cash_buy",
+        "cash_sell",
+        "wire_send",
+        "wire_receive",
+        "ret_1d",
+        "log_ret_1d",
+        "source_file",
+        "ingested_at",
+        "quality_flag",
+        "year",
+        "month",
+    ]
+    return df[cols]
+
+
+# ---------------------------------------------------------------------------
+# parquet 읽기/쓰기 유틸
+# ---------------------------------------------------------------------------
+
+
+def _read_existing(directory: Path) -> pd.DataFrame | None:
+    """이미 적재된 fact parquet이 있으면 읽어온다 (없으면 None)."""
+    if not directory.exists():
+        return None
+    try:
+        return pd.read_parquet(str(directory))
+    except Exception as e:
+        print(f"  경고: 기존 {directory} 읽기 실패({e}) - 이번 배치만으로 덮어씀")
+        return None
+
+
+def _write_partitioned(df: pd.DataFrame, directory: Path, partition_cols: list[str]) -> None:
+    """year/month 파티션에 '덮어쓰기'로 저장.
+
+    *** 실제로 겪은 버그 (2026-08-20) - 두 단계로 발견/수정함 ***
+
+    1단계: df.to_parquet(dir, engine="pyarrow", partition_cols=[...])
+    (etl.py/기존 ingest_batch.py가 쓰던 방식)를 이 스크립트로 두 번 연속
+    실행해서 재현해봤더니, 같은 (pair_key, date_key) 조합인데도 두 번째
+    실행 후 fact_fx_daily_reference 행 수가 4 -> 8로 늘어났다. pandas.
+    to_parquet의 파티션 쓰기 기본 동작이 "파티션 디렉토리를 비우고 다시
+    쓰기"가 아니라 "새 파일을 파티션 디렉토리에 추가"라서, 재실행할 때마다
+    겹치는 데이터가 쌓여서 중복된다.
+
+    이 버그는 이 파일뿐 아니라 etl.py/sql_setup.py가 읽는 원본
+    fact_fx_quote_30m 자체도 (기존 ingest_batch.py나 etl.py를 재실행한
+    적이 있다면) 이미 영향받았을 수 있다 - 한 번 `SELECT quote_id,
+    COUNT(*) FROM ... GROUP BY quote_id HAVING COUNT(*) > 1`로 중복 여부를
+    확인해보는 걸 권함.
+
+    2단계: 1단계를 pyarrow.dataset.write_dataset의
+    existing_data_behavior="delete_matching"으로 고치면 "쓰는 파티션만
+    지우고 다시 쓰기"가 되어 재실행 중복은 없어지는데, 그러면 이번 배치에
+    없는 (같은 연/월 파티션 안의) 예전 날짜가 통째로 사라지는 *다른* 문제가
+    생긴다 (예: 이번엔 8월 3~4일만 올렸는데 기존에 8월 1~2일이 있었다면
+    8월 파티션을 이번 배치로 덮어쓰면서 1~2일이 날아감). 그래서 이 함수를
+    부르기 *전에* run()에서 기존 데이터를 먼저 읽어 합치고 dedup까지 끝낸
+    "완전한" df를 넘기도록 했다 - 이 함수 자체는 병합을 하지 않고 그냥
+    파티션 단위로 덮어쓰기만 한다.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    part_schema = pa.schema([table.schema.field(c) for c in partition_cols])
+    pa_ds.write_dataset(
+        table,
+        base_dir=str(directory),
+        format="parquet",
+        partitioning=pa_ds.partitioning(part_schema, flavor="hive"),
+        existing_data_behavior="delete_matching",
+    )
+
+
+# ---------------------------------------------------------------------------
+# dim 갱신 (기존 + 신규 fact 통합)
+# ---------------------------------------------------------------------------
+
+
+def refresh_dim_date() -> None:
+    """fact_fx_quote_30m + fact_fx_daily_reference 전체를 다시 읽어서 dim_date 재생성."""
+    date_keys: set[int] = set()
+    for fact_dir in (FACT_DIR, STD_FACT_DIR):
+        if not fact_dir.exists():
+            continue
+        try:
+            d = pd.read_parquet(str(fact_dir), columns=["date_key"])
+            date_keys.update(int(k) for k in d["date_key"].tolist())
+        except Exception as e:
+            print(f"  dim_date 갱신 중 {fact_dir} 읽기 실패: {e}")
+
+    if not date_keys:
+        return
+
+    dates = sorted(
+        pd.to_datetime(pd.Series(sorted(date_keys)).astype(str), format="%Y%m%d").dt.date
+    )
+    rows = [
+        {
+            "date_key": int(d.strftime("%Y%m%d")),
+            "date": d,
+            "year": d.year,
+            "quarter": (d.month - 1) // 3 + 1,
+            "month": d.month,
+            "day": d.day,
+            "weekday": d.isoweekday(),
+            "weekday_name": d.strftime("%A"),
+            "is_weekend": d.isoweekday() >= 6,
+        }
+        for d in dates
+    ]
+    DIM_DIR.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_parquet(DIM_DIR / "dim_date.parquet", index=False)
+    print(f"dim_date 갱신: 총 {len(rows)}개 거래일 (30분호가 + 일별기준율 통합)")
+
+
+def refresh_dim_currency_pair(pair_codes: set[str]) -> None:
+    """std_daily에서 새로 발견된 통화코드를 dim_currency_pair.parquet에 upsert."""
+    path = DIM_DIR / "dim_currency_pair.parquet"
+    if path.exists():
+        existing = pd.read_parquet(path)
+    else:
+        existing = pd.DataFrame(
+            columns=[
+                "pair_key",
+                "pair",
+                "base_currency",
+                "quote_currency",
+                "pip_factor",
+                "source_symbol",
+                "is_active",
+            ]
+        )
+
+    known = set(existing["pair_key"]) if not existing.empty else set()
+    new_rows = []
+    for code in sorted(pair_codes):
+        pair_key = f"{code}KRW"
+        if pair_key in known:
+            continue
+        new_rows.append(
+            {
+                "pair_key": pair_key,
+                "pair": f"{code}/KRW",
+                "base_currency": code,
+                "quote_currency": "KRW",
+                "pip_factor": 100 if code == "JPY" else 10000,  # JPY 관행 - 확인 필요
+                "source_symbol": code,
+                "is_active": True,
+            }
+        )
+    if new_rows:
+        updated = pd.concat([existing, pd.DataFrame(new_rows)], ignore_index=True)
+        DIM_DIR.mkdir(parents=True, exist_ok=True)
+        updated.to_parquet(path, index=False)
+        print(f"  dim_currency_pair 갱신: {[r['pair_key'] for r in new_rows]} 추가")
+
+
+# ---------------------------------------------------------------------------
+# 실행
+# ---------------------------------------------------------------------------
+
+
+def run() -> None:
     files = [
         Path(p)
         for p in glob.glob(str(UPLOAD_DIR / "*"))
@@ -162,49 +454,75 @@ def run():
         return
 
     print(f"발견된 파일 {len(files)}개: {[f.name for f in files]}")
-    frames = []
+
+    legacy_frames: list[pd.DataFrame] = []
+    std_frames: list[pd.DataFrame] = []
+
     for f in files:
         try:
-            frames.append(load_one_file(f))
-            print(f"  로드 성공: {f.name}")
+            raw = _read_any(f)
+        except Exception as e:
+            print(f"  읽기 실패: {f.name} / {e}")
+            continue
+
+        fmt = _detect_format(list(raw.columns))
+        try:
+            if fmt == "legacy_intraday":
+                legacy_frames.append(load_legacy_intraday(raw, f))
+                print(f"  로드 성공 (기존 30분 호가): {f.name}")
+            elif fmt == "std_daily":
+                std_frames.append(load_std_daily(raw, f))
+                print(f"  로드 성공 (신규 일별 매매기준율): {f.name}")
+            else:
+                print(f"  포맷 인식 실패, 건너뜀: {f.name} (컬럼: {list(raw.columns)})")
         except Exception as e:
             print(f"  로드 실패: {f.name} / {e}")
 
-    if not frames:
+    if legacy_frames:
+        fact_df = build_fact_from_raw(pd.concat(legacy_frames, ignore_index=True))
+        existing = _read_existing(FACT_DIR)
+        if existing is not None:
+            fact_df = pd.concat([existing, fact_df], ignore_index=True)
+            fact_df = fact_df.drop_duplicates(
+                subset=["pair_key", "date_key", "time_key"], keep="last"
+            )
+            fact_df = fact_df.sort_values(["pair_key", "datetime_kst"]).reset_index(drop=True)
+            # 기존 데이터와 합친 뒤 다시 계산 - 안 그러면 이번 배치 첫 행의
+            # ret_30m이 "배치 시작 = 결측"으로 잘못 끊긴다 (배치 경계 문제).
+            fact_df["ret_30m"] = fact_df.groupby("pair_key")["mid_price"].pct_change()
+            fact_df["log_ret_30m"] = np.log(fact_df["mid_price"]) - np.log(
+                fact_df.groupby("pair_key")["mid_price"].shift(1)
+            )
+        _write_partitioned(fact_df, FACT_DIR, ["year", "month"])
+        print(
+            f"\nfact_fx_quote_30m 갱신: 총 {len(fact_df)} rows (기존 병합 포함), "
+            f"날짜 범위 {fact_df['date_key'].min()} ~ {fact_df['date_key'].max()}"
+        )
+
+    if std_frames:
+        std_df = build_fact_from_std_daily(pd.concat(std_frames, ignore_index=True))
+        existing_std = _read_existing(STD_FACT_DIR)
+        if existing_std is not None:
+            std_df = pd.concat([existing_std, std_df], ignore_index=True)
+            std_df = std_df.drop_duplicates(subset=["pair_key", "date_key"], keep="last")
+            std_df = std_df.sort_values(["pair_key", "trade_date"]).reset_index(drop=True)
+            std_df["ret_1d"] = std_df.groupby("pair_key")["base_rate"].pct_change()
+            std_df["log_ret_1d"] = np.log(std_df["base_rate"]) - np.log(
+                std_df.groupby("pair_key")["base_rate"].shift(1)
+            )
+        _write_partitioned(std_df, STD_FACT_DIR, ["year", "month"])
+        print(
+            f"\nfact_fx_daily_reference 갱신: 총 {len(std_df)} rows (기존 병합 포함), "
+            f"통화 {sorted(std_df['pair_code'].unique().tolist())}, "
+            f"날짜 범위 {std_df['date_key'].min()} ~ {std_df['date_key'].max()}"
+        )
+        refresh_dim_currency_pair(set(std_df["pair_code"].unique().tolist()))
+
+    if not legacy_frames and not std_frames:
         print("로드된 데이터가 없습니다.")
         return
 
-    raw_df = pd.concat(frames, ignore_index=True)
-    fact_df = build_fact_from_raw(raw_df)
-
-    FACT_DIR.mkdir(parents=True, exist_ok=True)
-    fact_df.to_parquet(FACT_DIR, engine="pyarrow", partition_cols=["year", "month"], index=False)
-    print(
-        f"\nfact_fx_quote_30m 갱신: 총 {len(fact_df)} rows, "
-        f"날짜 범위 {fact_df['date_key'].min()} ~ {fact_df['date_key'].max()}"
-    )
-
-    # dim_date는 fact 전체(기존 XML 소스 + 이번 배치)를 다시 읽어서 재생성
-    all_fact = pd.read_parquet(str(FACT_DIR))
-    dates = pd.to_datetime(all_fact["date_key"].astype(str), format="%Y%m%d").dt.date.unique()
-    rows = []
-    for d in sorted(dates):
-        rows.append(
-            {
-                "date_key": int(d.strftime("%Y%m%d")),
-                "date": d,
-                "year": d.year,
-                "quarter": (d.month - 1) // 3 + 1,
-                "month": d.month,
-                "day": d.day,
-                "weekday": d.isoweekday(),
-                "weekday_name": d.strftime("%A"),
-                "is_weekend": d.isoweekday() >= 6,
-            }
-        )
-    DIM_DIR.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_parquet(DIM_DIR / "dim_date.parquet", index=False)
-    print(f"dim_date 갱신: 총 {len(rows)}개 거래일")
+    refresh_dim_date()
 
 
 if __name__ == "__main__":
