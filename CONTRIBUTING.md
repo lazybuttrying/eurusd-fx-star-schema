@@ -100,12 +100,36 @@ python3 scripts/sql_setup.py --fresh   # DB 파일 삭제 후 처음부터 재�
   `read_parquet()` 자체가 아니라 **fetch 시점에** `InvalidInputException`이 나서
   원인 파악이 헷갈리기 쉽다 (스키마/쿼리 문제처럼 보이지만 사실 의존성 문제).
 
+### fact 테이블은 두 개 (그레인이 다름)
+
+| 테이블 | 그레인 | 소스 | 쓰는 dim |
+|---|---|---|---|
+| `fact_fx_quote_30m` | 30분 호가 | EtcExchange.jsp 계열 (EUR/USD bid/offer) | date, time_30m, currency_pair |
+| `fact_fx_daily_reference` | 하루 1건 고시 | StdExRate.jsp / ECOS 계열 (통화별 매매기준율) | date, currency_pair |
+
+`sql_setup.py`의 `FACT_SPECS`에 둘 다 등록되어 있고, parquet이 아직 없는 쪽은
+조용히 건너뛴다. fact를 추가할 때는 `FACT_SPECS`에 `{table, rejects, glob, columns}`
+한 줄만 넣으면 배치→행단위 격리 로직을 그대로 물려받는다. `columns`는 그 fact를
+만드는 함수의 반환 컬럼과 이름이 하나라도 어긋나면 `BinderException`이 난다.
+
 ### 제약조건 설계
 
-- **PK**: `fact_fx_quote_30m.quote_id`, 각 dim의 자연키(`date_key`, `time_key`, `pair_key`, `session_key`)
+- **PK**: `fact_fx_quote_30m.quote_id`, `fact_fx_daily_reference.reference_id`,
+  각 dim의 자연키(`date_key`, `time_key`, `pair_key`, `session_key`)
 - **FK**: fact의 `date_key`/`time_key`/`pair_key`가 각 dim을 참조 → dim을 fact보다 먼저 적재해야 함
-- **UNIQUE**: `(pair_key, date_key, time_key)` — 같은 슬롯 중복 적재 방지
-- **CHECK**: `offer_best >= bid_best` (스프레드 음수 불가), `quality_flag IN (...)` 등
+- **UNIQUE**: `(pair_key, date_key, time_key)` / 일별 fact는 `(pair_key, date_key)` — 중복 적재 방지
+- **CHECK**: `offer_best >= bid_best` (스프레드 음수 불가), `base_rate > 0`,
+  `cash_buy >= cash_sell` (국내 은행 고시 관행), `quality_flag IN (...)` 등
+
+### 적재 순서: fact를 먼저 비우고 dim을 채운다
+
+`load_dims()`는 dim을 idempotent하게 다시 채우려고 `DELETE FROM dim_*`을 하는데,
+fact에 행이 남아 있으면 DuckDB가 **FK 위반으로 그 DELETE를 거부한다**
+(`key "pair_key: EURKRW" is still referenced by a foreign key`). `--fresh`로 DB를
+새로 만들 때는 안 걸리고, 기존 DB에 두 번째로 실행할 때만 터지는 종류의 버그다.
+그래서 `run()`은 `clear_facts()` → `load_dims()` → `load_fact()` 순서로 돈다.
+이번에 적재를 건너뛸 fact도 `clear_facts()`에서 무조건 비운다 — 안 그러면 그 남은
+행이 다시 dim DELETE를 막는다.
 
 ### 예외 처리 방식
 

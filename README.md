@@ -72,7 +72,9 @@ python3 scripts/sql_setup.py --fresh
 ```
 
 `db/fx_pipeline.duckdb` 영구 DB에 `sql/schema.sql` 기준으로 적재하고, 제약조건 위반 행은
-죽이지 않고 `fact_fx_quote_30m_rejects` 테이블로 격리함. 자세한 설계는
+죽이지 않고 `<fact 테이블>_rejects`로 격리함. 적재 대상은 30분 그레인
+`fact_fx_quote_30m`과 일별 그레인 `fact_fx_daily_reference` 두 개이며, parquet이 아직
+없는 쪽은 건너뛴다. 자세한 설계는
 [CONTRIBUTING.md](./CONTRIBUTING.md#4-sql-스키마-duckdb-영구-db) 참고.
 
 ## 알려진 이슈

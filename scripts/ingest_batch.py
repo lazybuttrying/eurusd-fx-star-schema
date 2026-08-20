@@ -33,8 +33,12 @@
   3. 포맷별로 해당 fact parquet이 갱신되고, dim_date/dim_currency_pair도 새로
      발견된 값 기준으로 갱신된다 (날짜/통화 기준 중복 제거, 마지막 값 우선)
 
-주의: fact_fx_daily_reference는 아직 sql/schema.sql, sql_setup.py에 반영 안 됨
-(parquet까지만). DuckDB 제약조건 걸린 테이블로 올리려면 별도 작업 필요.
+fact_fx_daily_reference는 sql/schema.sql + sql_setup.py에도 반영되어 있으므로,
+이 스크립트로 parquet을 갱신한 뒤 `python3 sql_setup.py`를 돌리면 제약조건이 걸린
+DuckDB 테이블까지 그대로 올라간다. 제약조건을 위반하는 행은 배치를 죽이지 않고
+fact_fx_daily_reference_rejects로 격리된다 (특히 '현찰 살 때 >= 현찰 팔 때' CHECK는
+STD_COLUMN_MAP 매핑이 틀렸는지 잡아내는 장치를 겸하므로, 격리 건수가 많으면
+컬럼 매핑부터 의심할 것).
 """
 
 from __future__ import annotations
