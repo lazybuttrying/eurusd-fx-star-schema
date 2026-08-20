@@ -149,7 +149,35 @@ DuckDB는 제약조건 위반 시 그 **트랜잭션 전체**를 실패시킨다
 `except duckdb.Error`로 넓게 잡고 `type(e).__name__`을 reject_reason에 같이 남긴다
 (`sql_setup.py`의 `_insert_fact_row_by_row` 참고).
 
-## 5. 데이터 품질 규칙
+## 5. 테스트
+
+테스트 프레임워크 의존성 없이 그냥 실행하면 된다. 전부 합성 데이터라 네트워크가
+필요 없다 (수집 대상 사이트들이 막혀 있어도 돌아간다).
+
+```bash
+python3 tests/run_all.py          # 전체
+python3 tests/test_sql_load.py    # 하나만
+```
+
+| 파일 | 확인하는 것 |
+|---|---|
+| `test_column_matching.py` | 다운로드 파일 컬럼명 변형(`매매기준율(원)`, 영문 헤더 등)과 날짜 표기 변형을 견디는지 |
+| `test_ecos_parsing.py` | ECOS 응답 모킹 → 통화 자동 매칭 → CSV → `ingest_batch` 연결까지 |
+| `test_sql_load.py` | DuckDB 적재, CHECK 위반 격리, 재실행 멱등성, 두 fact 공존 |
+
+### 미검증 코드를 다룰 때
+
+수집 대상 사이트(smbs.biz, kita.net, ecos.bok.or.kr)가 이 작업 환경에서 차단되어
+있어서 **실제 응답으로 검증하지 못한 코드가 섞여 있다**. 그런 코드는:
+
+- 파일 상단 docstring에 무엇을 검증 못 했는지 명시한다.
+- 추측한 값(컬럼명, 통계표 코드, 항목 코드)을 하드코딩하지 말고 **런타임에 찾거나
+  후보군에서 매칭**한다. 못 찾으면 실제 값 목록을 그대로 에러 메시지에 담는다 —
+  사용자가 코드를 고쳐서 다시 돌리는 왕복을 줄이는 게 목적이다.
+- 원본 응답을 파일로 남기는 옵션을 둔다 (`ecos_collector.py --dump-raw`).
+  그 파일 하나면 파서를 확정할 수 있다.
+
+## 6. 데이터 품질 규칙
 
 - 모든 fact row는 `quality_flag` 컬럼을 가진다 (`OK` / `MISSING` 등). 결측을 조용히 버리지 않고
   플래그를 남긴 채로 적재한다.

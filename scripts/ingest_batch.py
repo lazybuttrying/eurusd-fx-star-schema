@@ -72,7 +72,7 @@ COLUMN_MAP = {
 STD_COLUMN_MAP = {
     "date": ["일자", "날짜", "date"],
     "pair_name": ["통화명", "통화", "currency", "pair"],
-    "base_rate": ["매매기준율", "매매 기준율", "기준율"],
+    "base_rate": ["매매기준율", "매매 기준율", "기준율", "매매기준환율", "base rate", "standard rate"],
     "cash_buy": ["현찰 살 때", "현찰살때", "cash buy"],
     "cash_sell": ["현찰 팔 때", "현찰팔때", "cash sell"],
     "wire_send": ["송금 보낼 때", "송금보낼때", "wire send"],
@@ -84,11 +84,48 @@ STD_COLUMN_MAP = {
 CURRENCY_CODE_RE = re.compile(r"(?<![A-Za-z])([A-Z]{3})(?![A-Za-z])")
 
 
+# 컬럼명 정규화: 공백/괄호/구두점/단위표기를 다 지운 뒤 비교한다.
+# "현찰 살 때" / "현찰살때" / "현찰살때(원)" / "현찰 살 때 (KRW)" 를 모두 같은 것으로 본다.
+_COL_NOISE_RE = re.compile(r"[\s()\[\]{}<>·・.,\-_/\\:;'\"]+")
+
+
+def _normalize_col(name: object) -> str:
+    return _COL_NOISE_RE.sub("", str(name)).strip().lower()
+
+
 def _find_col(columns: list[str], candidates: list[str]) -> str | None:
-    norm = {c.strip().lower(): c for c in columns}
-    for cand in candidates:
-        if cand.lower() in norm:
-            return norm[cand.lower()]
+    """후보 이름 중 하나에 해당하는 실제 컬럼명을 찾는다 (없으면 None).
+
+    실제 다운로드 파일의 컬럼명을 아직 확정 못 한 상태라(STD_COLUMN_MAP 주석 참고),
+    정확히 일치하는 것만 찾으면 "매매기준율(원)" 같은 흔한 변형 하나에도 깨진다.
+    그래서 3단계로 찾는다:
+
+      1) 정규화 후 완전 일치        - 가장 안전
+      2) 정규화 후 부분 문자열 포함  - "매매기준율" 후보가 "매매기준율(원)"에 매칭
+      3) 못 찾으면 None
+
+    2단계는 오매칭 위험이 있어서(예: "매매기준율" 후보가 "전일대비매매기준율"에도
+    걸림) 후보를 포함하는 컬럼이 여럿이면 *가장 짧은* 것을 고른다 - 군더더기가
+    덜 붙은 쪽이 대개 원하는 컬럼이다. 그리고 2단계로 찾았을 때는 어떤 컬럼을
+    골랐는지 print로 남긴다 (조용히 틀린 컬럼을 쓰는 게 제일 위험하므로).
+    """
+    norm_map: dict[str, str] = {}
+    for c in columns:
+        norm_map.setdefault(_normalize_col(c), c)
+
+    norm_cands = [_normalize_col(c) for c in candidates]
+
+    for nc in norm_cands:
+        if nc in norm_map:
+            return norm_map[nc]
+
+    for nc in norm_cands:
+        hits = sorted((n for n in norm_map if nc and nc in n), key=len)
+        if hits:
+            chosen = norm_map[hits[0]]
+            print(f"  컬럼 추정 매칭: '{candidates[norm_cands.index(nc)]}' -> '{chosen}'")
+            return chosen
+
     return None
 
 
@@ -103,8 +140,21 @@ def _read_any(path: Path) -> pd.DataFrame:
 def _parse_date(v) -> date:
     if isinstance(v, (datetime, pd.Timestamp)):
         return v.date()
-    s = str(v).strip().replace(".", "-").replace("/", "-")
-    return datetime.strptime(s, "%Y-%m-%d").date()
+    s = str(v).strip()
+    if any(ch in s for ch in "년월일"):
+        # "2026년 08월 20일" -> 공백을 먼저 다 지워야 "2026- 08- 20"이 안 된다
+        s = re.sub(r"\s+", "", s)
+        s = re.sub(r"[년월]", "-", s).replace("일", "")
+    elif " " in s:
+        # "2026-08-20 00:00:00"처럼 시각이 붙어 오면 날짜 부분만 쓴다
+        s = s.split()[0]
+    s = s.replace(".", "-").replace("/", "-").rstrip("-")
+    for fmt in ("%Y-%m-%d", "%Y%m%d", "%y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    raise ValueError(f"날짜로 해석할 수 없는 값: {v!r} (정규화 후: {s!r})")
 
 
 def _infer_currency_from_filename(path: Path) -> str | None:

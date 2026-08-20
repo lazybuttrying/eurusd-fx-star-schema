@@ -77,6 +77,15 @@ python3 scripts/sql_setup.py --fresh
 없는 쪽은 건너뛴다. 자세한 설계는
 [CONTRIBUTING.md](./CONTRIBUTING.md#4-sql-스키마-duckdb-영구-db) 참고.
 
+### 5) 테스트
+
+```bash
+python3 tests/run_all.py
+```
+
+전부 합성 데이터라 네트워크 없이 돌아간다. 자세한 내용은
+[CONTRIBUTING.md](./CONTRIBUTING.md#5-테스트) 참고.
+
 ## 알려진 이슈
 
 - **날짜별 자동 수집(GET) 불가**: `EtcExchange_xml.jsp?arr_value=...`를 직접 GET 요청하면
@@ -88,10 +97,20 @@ python3 scripts/sql_setup.py --fresh
 - smbs.biz 소스는 하루 08:00~18:30 (30분 간격, 22개 슬롯)만 제공. 심야/새벽 시간대는
   이 소스로 채울 수 없음 - 필요 시 별도 데이터 소스 추가 필요.
 - 주말은 시세가 없으므로 수집 대상에서 자동 제외.
+- **수집 대상 사이트 접근 차단**: 작업 환경(Claude Code)의 이그레스 정책에서
+  `www.smbs.biz`, `www.kita.net`, `ecos.bok.or.kr`이 모두 차단되어(CONNECT 403 /
+  EGRESS_BLOCKED) **실제 응답으로 검증하지 못한 수집 코드가 있다**
+  (`collector.py`, `kita_collector.py`, `ecos_collector.py`). 각 파일 docstring에
+  무엇이 미검증인지 적어뒀다. 파싱·적재 쪽은 합성 데이터로 검증되어 있다
+  (`tests/run_all.py`).
 
 ## 다음 단계
 
 - [ ] `frm_SearchDate` 실제 요청 캡처 후 `collector.py` 자동 수집 복구
+- [ ] ECOS 실제 응답 1회 확보 (`ECOS_API_KEY=... python3 scripts/ecos_collector.py --dump-raw`)
+      후 `ecos_collector.py`의 응답 컬럼 후보군 확정
+- [ ] StdExRate.jsp 엑셀 1건 확보 후 `STD_COLUMN_MAP` 확정
+      (컬럼명 변형은 정규화 매칭으로 상당수 흡수되지만, 실제 파일로 확인은 필요)
 - [ ] `mart_intraday_stats`, `mart_spread_liquidity`, `mart_event_window`, `mart_backtest_ready` 빌드 스크립트
 - [ ] `dim_macro_event` (CPI/NFP/FOMC) 연동
 - [ ] Kimchi premium 분석과의 조인 (Binance Korea USDT 흐름 데이터)
