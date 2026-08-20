@@ -86,6 +86,18 @@ python3 scripts/sql_setup.py --fresh
 - smbs.biz 소스는 하루 08:00~18:30 (30분 간격, 22개 슬롯)만 제공. 심야/새벽 시간대는
   이 소스로 채울 수 없음 - 필요 시 별도 데이터 소스 추가 필요.
 - 주말은 시세가 없으므로 수집 대상에서 자동 제외.
+- **ECOS(한국은행) 실호출 미검증**: 2026-08-20에 다시 시도했지만 이 작업 환경의 egress 정책이
+  `ecos.bok.or.kr:443` / `www.bok.or.kr:443` CONNECT를 403으로 막는다 (DNS는 정상, 같은 경로로
+  `api.github.com`은 200 - 회선 문제가 아니라 도메인 차단). 그래서 `ecos_collector.py`의 URL 패턴과
+  응답 스키마는 아직 커뮤니티 자료 기반 추정치다. 네트워크가 열린 로컬에서 먼저 진단부터 돌릴 것:
+
+  ```bash
+  export ECOS_API_KEY=발급받은키
+  python3 scripts/ecos_collector.py --probe
+  ```
+
+  `--probe`는 접속 -> 인증키 -> RESULT 에러코드 -> 응답 스키마 순으로 끊어서 어디서 막히는지만
+  찍어준다. 전 단계 통과를 확인한 뒤에 `discover_items()` / `collect_currency()`로 넘어갈 것.
 
 ## 다음 단계
 
