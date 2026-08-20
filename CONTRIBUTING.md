@@ -100,12 +100,36 @@ python3 scripts/sql_setup.py --fresh   # DB 파일 삭제 후 처음부터 재�
   `read_parquet()` 자체가 아니라 **fetch 시점에** `InvalidInputException`이 나서
   원인 파악이 헷갈리기 쉽다 (스키마/쿼리 문제처럼 보이지만 사실 의존성 문제).
 
+### fact 테이블은 두 개 (그레인이 다름)
+
+| 테이블 | 그레인 | 소스 | 쓰는 dim |
+|---|---|---|---|
+| `fact_fx_quote_30m` | 30분 호가 | EtcExchange.jsp 계열 (EUR/USD bid/offer) | date, time_30m, currency_pair |
+| `fact_fx_daily_reference` | 하루 1건 고시 | StdExRate.jsp / ECOS 계열 (통화별 매매기준율) | date, currency_pair |
+
+`sql_setup.py`의 `FACT_SPECS`에 둘 다 등록되어 있고, parquet이 아직 없는 쪽은
+조용히 건너뛴다. fact를 추가할 때는 `FACT_SPECS`에 `{table, rejects, glob, columns}`
+한 줄만 넣으면 배치→행단위 격리 로직을 그대로 물려받는다. `columns`는 그 fact를
+만드는 함수의 반환 컬럼과 이름이 하나라도 어긋나면 `BinderException`이 난다.
+
 ### 제약조건 설계
 
-- **PK**: `fact_fx_quote_30m.quote_id`, 각 dim의 자연키(`date_key`, `time_key`, `pair_key`, `session_key`)
+- **PK**: `fact_fx_quote_30m.quote_id`, `fact_fx_daily_reference.reference_id`,
+  각 dim의 자연키(`date_key`, `time_key`, `pair_key`, `session_key`)
 - **FK**: fact의 `date_key`/`time_key`/`pair_key`가 각 dim을 참조 → dim을 fact보다 먼저 적재해야 함
-- **UNIQUE**: `(pair_key, date_key, time_key)` — 같은 슬롯 중복 적재 방지
-- **CHECK**: `offer_best >= bid_best` (스프레드 음수 불가), `quality_flag IN (...)` 등
+- **UNIQUE**: `(pair_key, date_key, time_key)` / 일별 fact는 `(pair_key, date_key)` — 중복 적재 방지
+- **CHECK**: `offer_best >= bid_best` (스프레드 음수 불가), `base_rate > 0`,
+  `cash_buy >= cash_sell` (국내 은행 고시 관행), `quality_flag IN (...)` 등
+
+### 적재 순서: fact를 먼저 비우고 dim을 채운다
+
+`load_dims()`는 dim을 idempotent하게 다시 채우려고 `DELETE FROM dim_*`을 하는데,
+fact에 행이 남아 있으면 DuckDB가 **FK 위반으로 그 DELETE를 거부한다**
+(`key "pair_key: EURKRW" is still referenced by a foreign key`). `--fresh`로 DB를
+새로 만들 때는 안 걸리고, 기존 DB에 두 번째로 실행할 때만 터지는 종류의 버그다.
+그래서 `run()`은 `clear_facts()` → `load_dims()` → `load_fact()` 순서로 돈다.
+이번에 적재를 건너뛸 fact도 `clear_facts()`에서 무조건 비운다 — 안 그러면 그 남은
+행이 다시 dim DELETE를 막는다.
 
 ### 예외 처리 방식
 
@@ -125,7 +149,35 @@ DuckDB는 제약조건 위반 시 그 **트랜잭션 전체**를 실패시킨다
 `except duckdb.Error`로 넓게 잡고 `type(e).__name__`을 reject_reason에 같이 남긴다
 (`sql_setup.py`의 `_insert_fact_row_by_row` 참고).
 
-## 5. 데이터 품질 규칙
+## 5. 테스트
+
+테스트 프레임워크 의존성 없이 그냥 실행하면 된다. 전부 합성 데이터라 네트워크가
+필요 없다 (수집 대상 사이트들이 막혀 있어도 돌아간다).
+
+```bash
+python3 tests/run_all.py          # 전체
+python3 tests/test_sql_load.py    # 하나만
+```
+
+| 파일 | 확인하는 것 |
+|---|---|
+| `test_column_matching.py` | 다운로드 파일 컬럼명 변형(`매매기준율(원)`, 영문 헤더 등)과 날짜 표기 변형을 견디는지 |
+| `test_ecos_parsing.py` | ECOS 응답 모킹 → 통화 자동 매칭 → CSV → `ingest_batch` 연결까지 |
+| `test_sql_load.py` | DuckDB 적재, CHECK 위반 격리, 재실행 멱등성, 두 fact 공존 |
+
+### 미검증 코드를 다룰 때
+
+수집 대상 사이트(smbs.biz, kita.net, ecos.bok.or.kr)가 이 작업 환경에서 차단되어
+있어서 **실제 응답으로 검증하지 못한 코드가 섞여 있다**. 그런 코드는:
+
+- 파일 상단 docstring에 무엇을 검증 못 했는지 명시한다.
+- 추측한 값(컬럼명, 통계표 코드, 항목 코드)을 하드코딩하지 말고 **런타임에 찾거나
+  후보군에서 매칭**한다. 못 찾으면 실제 값 목록을 그대로 에러 메시지에 담는다 —
+  사용자가 코드를 고쳐서 다시 돌리는 왕복을 줄이는 게 목적이다.
+- 원본 응답을 파일로 남기는 옵션을 둔다 (`ecos_collector.py --dump-raw`).
+  그 파일 하나면 파서를 확정할 수 있다.
+
+## 6. 데이터 품질 규칙
 
 - 모든 fact row는 `quality_flag` 컬럼을 가진다 (`OK` / `MISSING` 등). 결측을 조용히 버리지 않고
   플래그를 남긴 채로 적재한다.
