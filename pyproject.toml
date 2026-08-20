@@ -1,0 +1,23 @@
+[project]
+name = "eurusd-fx-star-schema"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E/F: pycodestyle+pyflakes 기본, I: import 정렬, UP: 최신 문법 권장,
+# B: 흔한 버그 패턴, N: 네이밍 규칙
+select = ["E", "F", "I", "UP", "B", "N"]
+ignore = [
+    "E501",  # 라인 길이는 black이 담당 (ruff는 line-length만 참고, 강제 안 함)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["scripts"]

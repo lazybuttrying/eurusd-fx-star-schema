@@ -1,0 +1,11 @@
+# 산출물 (스크립트 재실행으로 복원 가능 - CONTRIBUTING 5장)
+fact/
+dim/
+mart/
+raw_xml/*.xml
+raw_kita/
+raw_ecos/
+ecos_out/
+db/
+__pycache__/
+.venv/
