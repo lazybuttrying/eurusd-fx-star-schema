@@ -30,6 +30,7 @@ requirements.txt에도 추가할 것 - 이 저장소엔 아직 없음).
 
 from __future__ import annotations
 
+import io
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -87,7 +88,9 @@ def _to_float(cell: str) -> float | None:
 
 
 def _find_rate_table(html_text: str) -> pd.DataFrame:
-    tables = pd.read_html(html_text)
+    # pandas 2.1+에서 문자열을 바로 넘기면 파일 경로로 오인해 FileNotFoundError가 남 -
+    # io.StringIO로 감싸야 리터럴 HTML로 인식한다.
+    tables = pd.read_html(io.StringIO(html_text))
     for t in tables:
         cols = [str(c).strip() for c in t.columns]
         if all(h in cols for h in REQUIRED_HEADERS):
